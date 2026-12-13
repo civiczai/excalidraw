@@ -1,0 +1,140 @@
+name: Build excalidraw (GHCR)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - Dockerfile
+      - .github/workflows/build.yml
+  schedule:
+    - cron: '37 3 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Force rebuild even if upstream fingerprint matches GHCR
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: build-excalidraw
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        run: git clone --depth=1 --branch main "https://github.com/${GITHUB_REPOSITORY}.git" .
+
+      - name: Compute lowercase GHCR owner
+        id: meta
+        run: |
+          owner="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
+          echo "owner=${owner}" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve upstream Excalidraw commit and Nginx base digest
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          upstream_sha="$(curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            https://api.github.com/repos/excalidraw/excalidraw/commits/master | jq -r '.sha // empty')"
+          if [ -z "${upstream_sha}" ]; then
+            echo "Failed to resolve latest excalidraw/excalidraw master commit" >&2
+            exit 1
+          fi
+          upstream_short="${upstream_sha:0:7}"
+          echo "upstream_sha=${upstream_sha}" >> "$GITHUB_OUTPUT"
+          echo "upstream_short=${upstream_short}" >> "$GITHUB_OUTPUT"
+          echo "Latest upstream Excalidraw commit: ${upstream_sha} (${upstream_short})"
+
+          base_digest="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "nginx:stable-alpine-slim" 2>/dev/null | tr -d '\r\n')"
+          if [ -z "${base_digest}" ]; then
+            echo "Failed to resolve nginx:stable-alpine-slim manifest digest" >&2
+            exit 1
+          fi
+          echo "base_digest=${base_digest}" >> "$GITHUB_OUTPUT"
+          echo "Base image digest (nginx:stable-alpine-slim): ${base_digest}"
+
+          refresh_week="$(date -u +%G-W%V)"
+          echo "refresh_week=${refresh_week}" >> "$GITHUB_OUTPUT"
+          echo "Refresh week: ${refresh_week}"
+
+          fingerprint_raw="base=${base_digest}|week=${refresh_week}"
+          fingerprint="$(printf '%s' "${fingerprint_raw}" | sha256sum | awk '{print $1}')"
+          echo "fingerprint=${fingerprint}" >> "$GITHUB_OUTPUT"
+          echo "Computed upstream fingerprint: ${fingerprint}"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check if rebuild is needed
+        id: ghcr
+        run: |
+          image="ghcr.io/${{ steps.meta.outputs.owner }}/excalidraw:latest"
+          desired_fp="${{ steps.check.outputs.fingerprint }}"
+          force="false"
+          if [ "${{ inputs.force == true }}" = "true" ] || [ "${{ github.event_name == 'push' }}" = "true" ]; then
+            force="true"
+          fi
+
+          current_fp="$(docker buildx imagetools inspect --raw "${image}" 2>/dev/null | jq -r '.annotations["io.civiczai.upstream.fingerprint"] // empty')"
+
+          if [ "${force}" = "true" ]; then
+            echo "Force rebuild requested (event=${{ github.event_name }}, input.force=${{ inputs.force || false }}); building."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          elif [ -n "${current_fp}" ] && [ "${current_fp}" = "${desired_fp}" ]; then
+            echo "::notice::${image} upstream fingerprint matches (${desired_fp}); skipping build."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Upstream fingerprint changed or missing (current=${current_fp:-<none>}, desired=${desired_fp}); building."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Clone upstream excalidraw/excalidraw
+        if: steps.ghcr.outputs.should_build == 'true'
+        run: |
+          git init upstream
+          git -C upstream fetch --depth=1 https://github.com/excalidraw/excalidraw.git "${{ steps.check.outputs.upstream_sha }}"
+          git -C upstream checkout FETCH_HEAD
+
+      - name: Set up Docker Buildx
+        if: steps.ghcr.outputs.should_build == 'true'
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build and push multi-arch excalidraw image
+        if: steps.ghcr.outputs.should_build == 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: ./upstream
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          pull: true
+          push: true
+          no-cache: ${{ inputs.force == true }}
+          build-args: |
+            APK_REFRESH_STAMP=${{ steps.check.outputs.refresh_week }}-${{ github.run_id }}
+          tags: |
+            ghcr.io/${{ steps.meta.outputs.owner }}/excalidraw:latest
+            ghcr.io/${{ steps.meta.outputs.owner }}/excalidraw:sha-${{ steps.check.outputs.upstream_short }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ steps.check.outputs.upstream_sha }}
+            org.opencontainers.image.description=Hardened multi-arch Excalidraw static build on latest nginx:stable-alpine-slim
+          annotations: |
+            index:io.civiczai.upstream.fingerprint=${{ steps.check.outputs.fingerprint }}
+            index:io.civiczai.upstream.excalidraw-sha=${{ steps.check.outputs.upstream_sha }}
+            index:io.civiczai.upstream.base-digest=${{ steps.check.outputs.base_digest }}
+            index:io.civiczai.upstream.refresh-week=${{ steps.check.outputs.refresh_week }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
